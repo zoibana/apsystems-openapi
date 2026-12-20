@@ -20,6 +20,7 @@ from homeassistant.util.dt import now as dt_now
 import logging
 
 from .const import DOMAIN
+from .polling import ac_power_series, dc_channels, last_number, lifetime_value, numeric
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,12 +37,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     # Create per-inverter sensors from discovered inverter list
     for inv in coordinator.data.get("inverters", []):
         entities.append(APSInverterPowerSensor(coordinator, sid, inv))
-        entities.append(APSInverterDCPowerCh1Sensor(coordinator, sid, inv))
-        entities.append(APSInverterDCPowerCh2Sensor(coordinator, sid, inv))
-        entities.append(APSInverterDCVoltageCh1Sensor(coordinator, sid, inv))
-        entities.append(APSInverterDCVoltageCh2Sensor(coordinator, sid, inv))
-        entities.append(APSInverterDCCurrentCh1Sensor(coordinator, sid, inv))
-        entities.append(APSInverterDCCurrentCh2Sensor(coordinator, sid, inv))
+        for channel in dc_channels(inv.get("type")):
+            entities.extend([
+                APSInverterDCSensor(coordinator, sid, inv, channel, "power"),
+                APSInverterDCSensor(coordinator, sid, inv, channel, "voltage"),
+                APSInverterDCSensor(coordinator, sid, inv, channel, "current"),
+            ])
         entities.append(APSInverterACVoltageSensor(coordinator, sid, inv))
         entities.append(APSInverterFrequencySensor(coordinator, sid, inv))
         entities.append(APSInverterTemperatureSensor(coordinator, sid, inv))
@@ -81,30 +82,19 @@ class APSLifetimeEnergySensor(APSBaseEntity, RestoreEntity):
         """Restore last known value on HA restart."""
         await super().async_added_to_hass()
         if (last_state := await self.async_get_last_state()) is not None:
-            try:
-                val = float(last_state.state)
-                if val > 0:
-                    self._last_valid_value = val
-            except (TypeError, ValueError):
-                pass
+            self._last_valid_value = lifetime_value(None, last_state.state)
 
     @property
     def native_value(self) -> StateType:
-        summary = self.coordinator.data.get("summary", {})
-        if summary and summary.get("code") == 0:
-            data = summary.get("data", {})
-            try:
-                val = float(data.get("lifetime"))
-                if val > 0:
-                    self._last_valid_value = val
-                    return val
-            except (TypeError, ValueError):
-                pass
+        summary = self.coordinator.data.get("summary") or {}
+        if summary.get("code") == 0:
+            self._last_valid_value = lifetime_value(
+                self._last_valid_value, (summary.get("data") or {}).get("lifetime"))
         return self._last_valid_value
 
     @property
     def extra_state_attributes(self):
-        summary = self.coordinator.data.get("summary", {}).get("data", {}) or {}
+        summary = (self.coordinator.data.get("summary") or {}).get("data") or {}
         hourly = self.coordinator.data.get("hourly", {}) or {}
         solar_active = self.coordinator.data.get("solar_active", True)
 
@@ -113,7 +103,7 @@ class APSLifetimeEnergySensor(APSBaseEntity, RestoreEntity):
             "month_kwh": _safe_float(summary.get("month")),
             "year_kwh": _safe_float(summary.get("year")),
             "hourly_kwh": hourly.get("data"),
-            "hourly_date": self.coordinator.data.get("date"),
+            "hourly_date": self.coordinator.data.get("hourly_date"),
             "source": "APsystems OpenAPI",
             "solar_hours_active": solar_active,
             "status": "Solar hours" if solar_active else "Night hours (cached data)"
@@ -141,7 +131,7 @@ class APSTodayEnergySensor(APSBaseEntity, RestoreEntity):
             except (TypeError, ValueError):
                 pass
             if last_state.attributes:
-                self._last_date = last_state.attributes.get("hourly_date")
+                self._last_date = last_state.attributes.get("data_date", last_state.attributes.get("hourly_date"))
 
     @property
     def last_reset(self) -> dt_datetime | None:
@@ -158,33 +148,15 @@ class APSTodayEnergySensor(APSBaseEntity, RestoreEntity):
             self._last_valid_value = 0.0
             self._last_date = today
 
-        # Only use coordinator data if it's from today
-        data_date = self.coordinator.data.get("date")
-        if data_date == today:
-            # Try to compute from hourly data
-            hourly = self.coordinator.data.get("hourly", {})
-            if hourly and hourly.get("code") == 0:
-                series = hourly.get("data") or []
-                try:
-                    total = round(sum(float(x) for x in series if x is not None), 3)
-                    if total > 0:
-                        self._last_valid_value = total
-                        self._last_date = today
-                        return total
-                except (TypeError, ValueError):
-                    pass
-
-            # Fallback to summary "today" field
-            summary = self.coordinator.data.get("summary", {})
-            if summary and summary.get("code") == 0:
-                data = summary.get("data", {})
-                today_val = _safe_float(data.get("today"))
-                if today_val is not None and today_val > 0:
-                    self._last_valid_value = today_val
-                    self._last_date = today
-                    return today_val
-
-        # Return cached value (persists through night until midnight)
+        # Always prefer the current day's official summary, which is polled
+        # more frequently than the optional hourly history.
+        if self.coordinator.data.get("summary_date") == today:
+            summary = self.coordinator.data.get("summary") or {}
+            value = numeric((summary.get("data") or {}).get("today"))
+            if summary.get("code") == 0 and value is not None and value >= 0:
+                self._last_valid_value = value
+                self._last_date = today
+                return value
         if self._last_date is None:
             self._last_date = today
         return self._last_valid_value if self._last_valid_value is not None else 0.0
@@ -196,7 +168,8 @@ class APSTodayEnergySensor(APSBaseEntity, RestoreEntity):
 
         return {
             "hourly_kwh": hourly.get("data"),
-            "hourly_date": self._last_date or self.coordinator.data.get("date"),
+            "hourly_date": self.coordinator.data.get("hourly_date"),
+            "data_date": self._last_date,
             "solar_hours_active": solar_active,
             "status": "Solar hours" if solar_active else "Night hours (cached data)"
         }
@@ -239,57 +212,37 @@ class APSInverterPowerSensor(APSBaseEntity):
     # -- helpers --
 
     @staticmethod
-    def _latest(series):
-        """Return the last non-null numeric value in a list."""
-        for v in reversed(series or []):
-            try:
-                f = float(v)
-                if f == f:  # skip NaN
-                    return round(f, 1)
-            except (TypeError, ValueError):
-                continue
-        return None
-
-    @staticmethod
     def _peak(series):
-        """Return the peak numeric value in a list."""
-        try:
-            vals = [float(x) for x in (series or []) if x is not None]
-            return round(max(vals), 1) if vals else None
-        except (TypeError, ValueError):
-            return None
+        vals = [n for x in series or [] if (n := numeric(x)) is not None]
+        return round(max(vals), 1) if vals else None
 
     # -- HA properties --
 
     @property
     def native_value(self) -> StateType:
         energy = self.coordinator.data.get("inverter_energy", {}).get(self._uid, {})
-        return self._latest(energy.get("ac_p1"))
+        return last_number(ac_power_series(energy))
 
     @property
     def extra_state_attributes(self):
         energy = self.coordinator.data.get("inverter_energy", {}).get(self._uid, {})
 
-        dc_p1 = energy.get("dc_p1", [])
-        dc_p2 = energy.get("dc_p2", [])
-        ac_p = energy.get("ac_p1", [])
-        times = energy.get("t", [])
-
-        return {
+        ac_p = ac_power_series(energy)
+        attrs = {
             "inverter_uid": self._uid,
             "inverter_type": self._inv_type,
             "ecu_id": self._eid,
-            "dc_channel1_power_w": self._latest(dc_p1),
-            "dc_channel2_power_w": self._latest(dc_p2),
-            "dc_channel1_peak_w": self._peak(dc_p1),
-            "dc_channel2_peak_w": self._peak(dc_p2),
             "ac_power_peak_w": self._peak(ac_p),
             "hourly_ac_power": ac_p,
-            "hourly_dc_p1": dc_p1,
-            "hourly_dc_p2": dc_p2,
-            "hourly_times": times,
+            "hourly_times": energy.get("t", []),
             "data_date": self.coordinator.data.get("inverter_energy_date"),
         }
+        for channel in dc_channels(self._inv_type):
+            series = energy.get(f"dc_p{channel}", [])
+            attrs[f"dc_channel{channel}_power_w"] = last_number(series)
+            attrs[f"dc_channel{channel}_peak_w"] = self._peak(series)
+            attrs[f"hourly_dc_p{channel}"] = series
+        return attrs
 
 
 # ---------------------------------------------------------------------------
@@ -322,74 +275,29 @@ class _APSInverterFieldSensor(APSBaseEntity):
     def native_value(self) -> StateType:
         energy = self.coordinator.data.get("inverter_energy", {}).get(self._uid, {})
         series = energy.get(self._field_key, [])
-        for v in reversed(series or []):
-            try:
-                f = float(v)
-                if f == f:
-                    return round(f, 2)
-            except (TypeError, ValueError):
-                continue
-        return None
+        return last_number(series)
+
+    @property
+    def extra_state_attributes(self):
+        return {"data_date": self.coordinator.data.get("inverter_energy_date")}
 
 
-class APSInverterDCPowerCh1Sensor(_APSInverterFieldSensor):
-    _attr_device_class = SensorDeviceClass.POWER
+class APSInverterDCSensor(_APSInverterFieldSensor):
+    """Power, voltage or current for one independently monitored PV input."""
+
     _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfPower.WATT
-    _field_key = "dc_p1"
 
-    def __init__(self, coordinator, sid, inv):
-        super().__init__(coordinator, sid, inv, "dc_power_ch1", "DC Power Ch1")
-
-
-class APSInverterDCPowerCh2Sensor(_APSInverterFieldSensor):
-    _attr_device_class = SensorDeviceClass.POWER
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfPower.WATT
-    _field_key = "dc_p2"
-
-    def __init__(self, coordinator, sid, inv):
-        super().__init__(coordinator, sid, inv, "dc_power_ch2", "DC Power Ch2")
-
-
-class APSInverterDCVoltageCh1Sensor(_APSInverterFieldSensor):
-    _attr_device_class = SensorDeviceClass.VOLTAGE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfElectricPotential.VOLT
-    _field_key = "dc_v1"
-
-    def __init__(self, coordinator, sid, inv):
-        super().__init__(coordinator, sid, inv, "dc_voltage_ch1", "DC Voltage Ch1")
-
-
-class APSInverterDCVoltageCh2Sensor(_APSInverterFieldSensor):
-    _attr_device_class = SensorDeviceClass.VOLTAGE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfElectricPotential.VOLT
-    _field_key = "dc_v2"
-
-    def __init__(self, coordinator, sid, inv):
-        super().__init__(coordinator, sid, inv, "dc_voltage_ch2", "DC Voltage Ch2")
-
-
-class APSInverterDCCurrentCh1Sensor(_APSInverterFieldSensor):
-    _attr_device_class = SensorDeviceClass.CURRENT
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfElectricCurrent.AMPERE
-    _field_key = "dc_i1"
-
-    def __init__(self, coordinator, sid, inv):
-        super().__init__(coordinator, sid, inv, "dc_current_ch1", "DC Current Ch1")
-
-
-class APSInverterDCCurrentCh2Sensor(_APSInverterFieldSensor):
-    _attr_device_class = SensorDeviceClass.CURRENT
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfElectricCurrent.AMPERE
-    _field_key = "dc_i2"
-
-    def __init__(self, coordinator, sid, inv):
-        super().__init__(coordinator, sid, inv, "dc_current_ch2", "DC Current Ch2")
+    def __init__(self, coordinator, sid, inv, channel, kind):
+        field, device_class, unit = {
+            "power": ("p", SensorDeviceClass.POWER, UnitOfPower.WATT),
+            "voltage": ("v", SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT),
+            "current": ("i", SensorDeviceClass.CURRENT, UnitOfElectricCurrent.AMPERE),
+        }[kind]
+        self._field_key = f"dc_{field}{channel}"
+        self._attr_device_class = device_class
+        self._attr_native_unit_of_measurement = unit
+        super().__init__(coordinator, sid, inv, f"dc_{kind}_ch{channel}",
+                         f"DC {kind.title()} Ch{channel}")
 
 
 class APSInverterACVoltageSensor(_APSInverterFieldSensor):

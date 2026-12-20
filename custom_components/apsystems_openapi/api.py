@@ -62,19 +62,22 @@ class APSClient:
         self.base_url = base_url.rstrip("/")
         self._session = session or aiohttp.ClientSession()
         self._owns_session = session is None # track ownership
+        self._retry_after = 0.0
+        self._limit_code = None
 
     async def close(self):
         if self._owns_session and self._session and not self._session.closed:
             await self._session.close()
 
     async def _get(self, path: str, params: dict | None = None):
+        if self._limit_code is not None and time.monotonic() < self._retry_after:
+            raise APSRateLimitError(self._limit_code, path)
         url = self.base_url + path
-        headers, s2s = _build_signature(self.app_id, self.app_secret, path, "GET")
-        # Helpful debug line:
-        _LOGGER.debug("APS GET %s params=%s s2s_preview=%s…", path, params, s2s[:60])
+        headers, _ = _build_signature(self.app_id, self.app_secret, path, "GET")
+        _LOGGER.debug("APsystems request: %s", path.rsplit("/", 2)[-2])
         async with self._session.get(url, headers=headers, params=params) as r:
             txt = await r.text()
-            _LOGGER.debug("APS %s → %s %s", url, r.status, txt[:500])
+            _LOGGER.debug("APsystems HTTP status: %s", r.status)
             r.raise_for_status()
             # Parse the body ourselves rather than r.json(): the APsystems API
             # sometimes returns valid JSON with an unexpected content-type
@@ -84,12 +87,14 @@ class APSClient:
             if code in API_LIMIT_CODES:
                 reason = API_LIMIT_CODE_MESSAGES.get(code, "access limit exceeded")
                 _LOGGER.error(
-                    "APsystems API %s (code %s) on %s — no further data will be "
-                    "fetched until the limit resets. Increase the scan interval "
+                    "APsystems API %s (code %s) on %s — pausing requests before retrying. Increase the scan interval "
                     "to stay under the 1000 calls/month quota.",
                     reason, code, path,
                 )
+                self._limit_code = code
+                self._retry_after = time.monotonic() + (86400 if code == 2005 else 3600)
                 raise APSRateLimitError(code, path)
+            self._limit_code = None
             return data
 
     async def get_system_summary(self):

@@ -23,7 +23,7 @@ import aiohttp
 
 # Load api.py / const.py directly so we never import apsystems_openapi/__init__.py
 # (which requires Home Assistant).
-_pkg_dir = Path(__file__).resolve().parent.parent / "apsystems_openapi"
+_pkg_dir = Path(__file__).resolve().parent.parent / "custom_components" / "apsystems_openapi"
 
 
 def _load_module(name: str, path: Path):

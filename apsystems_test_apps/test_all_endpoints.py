@@ -22,7 +22,7 @@ from pathlib import Path
 
 # Import api.py and const.py directly so we never trigger
 # apsystems_openapi/__init__.py (which requires homeassistant).
-_pkg_dir = Path(__file__).resolve().parent.parent / "apsystems_openapi"
+_pkg_dir = Path(__file__).resolve().parent.parent / "custom_components" / "apsystems_openapi"
 
 def _load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)

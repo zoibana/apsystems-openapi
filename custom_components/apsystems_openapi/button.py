@@ -39,15 +39,7 @@ class APSRefreshInvertersButton(ButtonEntity):
 
     async def async_press(self) -> None:
         store = self.hass.data[DOMAIN][self._entry.entry_id]
-        refresh_fn = store["refresh_inverter_list"]
-        coordinator = store["coordinator"]
-
-        _LOGGER.info("Manual inverter scan triggered")
-        inverters = await refresh_fn()
-        _LOGGER.info("Scan complete: %d inverter(s) found", len(inverters))
-
-        # Trigger a coordinator refresh so new sensors pick up the updated list
-        await coordinator.async_request_refresh()
+        await store["refresh_inverter_list"]()
 
 
 class APSRefreshInverterEnergyButton(ButtonEntity):
@@ -72,11 +64,4 @@ class APSRefreshInverterEnergyButton(ButtonEntity):
 
     async def async_press(self) -> None:
         store = self.hass.data[DOMAIN][self._entry.entry_id]
-        refresh_fn = store["refresh_inverter_energy"]
-        coordinator = store["coordinator"]
-
-        _LOGGER.info("Manual inverter energy refresh triggered")
-        energy = await refresh_fn()
-        _LOGGER.info("Inverter energy refresh complete: %d inverter(s)", len(energy))
-
-        await coordinator.async_request_refresh()
+        await store["refresh_inverter_energy"]()

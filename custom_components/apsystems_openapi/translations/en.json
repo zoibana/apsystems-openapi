@@ -16,8 +16,8 @@
         },
         "data_description": {
           "auto_scan_interval": "When enabled, the polling interval is sized automatically to stay within the API quota. Disable to use the fixed interval below.",
-          "scan_interval": "Seconds between API calls during solar hours (1800–7200, default 1800 = 30 min). Ignored when automatic optimisation is enabled.",
-          "sunrise_offset": "Minutes to wait after sunrise before starting API calls (0–120, default 30).",
+          "scan_interval": "Seconds between API calls during solar hours (3600–7200, default 3600 = 60 min). Ignored when automatic optimisation is enabled.",
+          "sunrise_offset": "Minutes to wait after sunrise before starting API calls (0–120, default 0).",
           "sunset_offset": "Minutes to wait after sunset before stopping API calls (0–120, default 30)."
         }
       }
@@ -41,7 +41,7 @@
         },
         "data_description": {
           "auto_scan_interval": "When enabled, the polling interval is sized automatically to stay within the API quota. Disable to use the fixed interval below.",
-          "scan_interval": "Seconds between API calls during solar hours (1800–7200, default 1800 = 30 min). Ignored when automatic optimisation is enabled."
+          "scan_interval": "Seconds between API calls during solar hours (3600–7200, default 3600 = 60 min). Ignored when automatic optimisation is enabled."
         }
       }
     }
